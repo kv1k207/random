@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { StyleSheet, View, findNodeHandle } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 
 import {
   type AdventureMapProps,
@@ -169,7 +169,7 @@ export function AdventureMap({
   recenterSignal,
 }: AdventureMapProps) {
   const scheme = useColorScheme();
-  const mapContainerRef = useRef<any>(null);
+  const mapContainerRef = useRef<HTMLElement | null>(null);
   const mapRef = useRef<MapglMap | null>(null);
   const markersRef = useRef<MapglMarker[]>([]);
   const polylineRef = useRef<MapglPolyline | null>(null);
@@ -287,7 +287,7 @@ export function AdventureMap({
 
   useEffect(() => {
     if (!isMountedRef.current || !MAP_KEY || !scriptLoaded || !mapglRef.current) return;
-    const node = findNodeHandle(mapContainerRef.current) as unknown as HTMLElement | null;
+    const node = mapContainerRef.current;
     if (!node || mapRef.current) return;
 
     const mapgl = mapglRef.current;
@@ -427,7 +427,7 @@ export function AdventureMap({
 
   return (
     <ThemedView style={styles.container}>
-      <View ref={mapContainerRef} style={styles.map} />
+      <View ref={el => { mapContainerRef.current = el as unknown as HTMLElement | null; }} style={styles.map} />
       {mapError && (
         <ThemedView type="backgroundElement" style={styles.errorCard}>
           <ThemedText type="small" themeColor="danger">
