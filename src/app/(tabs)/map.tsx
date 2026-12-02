@@ -79,7 +79,7 @@ export default function MapScreen() {
   const adventure = adventures.find((item) => item.status === 'active') ?? adventures[0];
   const targets =
     adventure?.tasks
-      .filter((task) => task.location)
+      .filter((task) => Boolean(task.location))
       .map((task) => ({
         id: task.id,
         lat: task.location!.lat,
