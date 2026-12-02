@@ -38,10 +38,6 @@
         {
           "locationWhenInUsePermission": "RANDOM использует твою геопозицию, чтобы строить маршруты и считать пройденные метры"
         }
-      ],
-      [
-        "expo-yandex-mapkit",
-        { "apiKey": "131ab94b-58c4-4e6d-9fdd-b815fdb063a4", "locale": "ru_RU" }
       ]
     ],
     "experiments": {

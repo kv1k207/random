@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { MapContainer, TileLayer, Marker, Polyline } from 'react-leaflet';
 import {
-  type DivIcon,
-  type LeafletEvent,
-  divIcon,
-  type Map as LMap,
-} from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-
-import { StyleSheet } from 'react-native';
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { StyleSheet, View, findNodeHandle } from 'react-native';
 
 import {
   type AdventureMapProps,
@@ -18,9 +15,15 @@ import {
   type VisitedMapPoint,
 } from '@/components/adventure-map.props';
 import { ThemedView } from '@/components/themed-view';
+import { ThemedText } from '@/components/themed-text';
+import { Spacing } from '@/constants/theme';
+import { useColorScheme } from '@/hooks/use-color-scheme';
 import { haversineMeters } from '@/utils/geo';
 
-const DEFAULT_CENTER = { latitude: 55.7558, longitude: 37.6173 };
+const MAPGL_SCRIPT_URL = 'https://mapgl.2gis.com/api/js/v1';
+const MAP_KEY = process.env.EXPO_PUBLIC_2GIS_MAPGL_KEY ?? '';
+
+const DEFAULT_CENTER: [number, number] = [37.6173, 55.7558];
 const DEFAULT_ZOOM = 12;
 const USER_ZOOM = 15;
 const USER_DOT_COLOR = '#2F6BFF';
@@ -32,9 +35,46 @@ const FOLLOW_MOVE_METERS = 50;
 const NEARBY_TARGETS_METERS = 3500;
 const PROGRAMMATIC_MOVE_GRACE_MS = 1800;
 
-const VIEW_PADDING = [90, 50, 160, 50];
+const VIEW_PADDING = { top: 90, bottom: 160, left: 50, right: 50 };
 
-type CameraPosition = { latitude: number; longitude: number; zoom: number };
+type Camera = { center: [number, number]; zoom: number };
+type Bounds = { southWest: [number, number]; northEast: [number, number] };
+
+type MapglMap = {
+  fitBounds: (bounds: BoundsRaw, options?: MapglFitBoundsOptions) => void;
+  setCenter: (center: number[], options?: MapglAnimationOptions) => void;
+  setZoom: (zoom: number, options?: MapglAnimationOptions) => void;
+  flyTo: (latlng: { lat: number; lng: number }, zoom?: number, options?: MapglZoomPanOptions) => void;
+  on: (event: string, handler: (e: MapglEvent) => void) => void;
+  off: (event: string, handler: (e: MapglEvent) => void) => void;
+  destroy: () => void;
+};
+
+type BoundsRaw = { southWest: number[]; northEast: number[] };
+type MapglFitBoundsOptions = {
+  padding?: { top: number; right: number; bottom: number; left: number };
+  animation?: MapglAnimationOptions;
+  maxZoom?: number;
+};
+type MapglAnimationOptions = {
+  animate?: boolean;
+  duration?: number;
+};
+type MapglZoomPanOptions = {
+  animate?: boolean;
+  duration?: number;
+};
+type MapglEvent = { isUser?: boolean };
+
+type MapglMarker = { destroy: () => void };
+type MapglPolyline = { destroy: () => void };
+
+type MapglGlobal = {
+  Map: new (container: HTMLElement, options: any) => MapglMap;
+  Marker: new (map: MapglMap, options: any) => MapglMarker;
+  HtmlMarker: new (map: MapglMap, options: any) => MapglMarker;
+  Polyline: new (map: MapglMap, options: any) => MapglPolyline;
+};
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -44,71 +84,79 @@ function zoomForSpan(span: number): number {
   return clamp(Math.log2(547 / Math.max(span, 0.0005)), 3, 18);
 }
 
-function boundsOf(points: MapPoint[]) {
-  const lats = points.map((p) => p.lat);
-  const lngs = points.map((p) => p.lng);
+function boundsOf(points: MapPoint[]): Bounds {
+  const lats = points.map((point) => point.lat);
+  const lngs = points.map((point) => point.lng);
   return {
-    southWest: { latitude: Math.min(...lats), longitude: Math.min(...lngs) },
-    northEast: { latitude: Math.max(...lats), longitude: Math.max(...lngs) },
+    southWest: [Math.min(...lngs), Math.min(...lats)],
+    northEast: [Math.max(...lngs), Math.max(...lats)],
   };
 }
 
-function cameraFor(user: MapPoint | null, targets: MapPoint[]): CameraPosition {
+function cameraFor(user: MapPoint | null, targets: MapPoint[]): Camera {
   if (user) {
-    return { latitude: user.lat, longitude: user.lng, zoom: USER_ZOOM };
+    return { center: [user.lng, user.lat], zoom: USER_ZOOM };
   }
   if (targets.length === 0) {
-    return { ...DEFAULT_CENTER, zoom: DEFAULT_ZOOM };
+    return { center: DEFAULT_CENTER, zoom: DEFAULT_ZOOM };
   }
   const { southWest, northEast } = boundsOf(targets);
-  const span = Math.max(
-    northEast.longitude - southWest.longitude,
-    northEast.latitude - southWest.latitude,
-  ) * 1.6;
+  const span = Math.max(northEast[0] - southWest[0], northEast[1] - southWest[1]) * 1.6;
   return {
-    latitude: (southWest.latitude + northEast.latitude) / 2,
-    longitude: (southWest.longitude + northEast.longitude) / 2,
+    center: [(southWest[0] + northEast[0]) / 2, (southWest[1] + northEast[1]) / 2],
     zoom: zoomForSpan(span),
   };
 }
 
-function dotIcon(color: string, size: number): DivIcon {
-  return divIcon({
-    className: 'rndm-map-dot',
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
-    html: `<div style="width:${size}px;height:${size}px;border-radius:${size / 2}px;background:${color};border:2.5px solid #ffffff;box-sizing:border-box;"></div>`,
-  });
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
-function targetIcon(accent: string, label: string): DivIcon {
-  const safe = String(label ?? 'Цель').replace(/"/g, '&quot;');
-  return divIcon({
-    className: 'rndm-map-target',
-    iconSize: [TARGET_LABEL_WIDTH, 40],
-    iconAnchor: [TARGET_LABEL_WIDTH / 2, 10],
-    html: `
-      <div style="display:flex;flex-direction:column;align-items:center">
-        <div style="width:16px;height:16px;border-radius:8px;background:${accent};border:2.5px solid #ffffff;box-sizing:border-box;"></div>
-        <div style="font-size:11px;font-weight:600;color:#1f2430;background:rgba(255,255,255,.92);padding:6px 2px;border-radius:6px;max-width:${TARGET_LABEL_WIDTH}px;text-align:center;white-space:normal">${safe}</div>
-      </div>
-    `,
-  });
+function dotHtml(color: string, size: number): string {
+  return (
+    `<div style="width:${size}px;height:${size}px;` +
+    'border-radius:50%;box-sizing:border-box;' +
+    `background:${color};border:2.5px solid #ffffff;` +
+    'box-shadow:0 1px 4px rgba(0,0,0,.45);"></div>'
+  );
 }
 
-function friendIcon(emoji: string, name: string): DivIcon {
-  const safe = String(name ?? 'Друг').replace(/"/g, '&quot;');
-  return divIcon({
-    className: 'rndm-map-friend',
-    iconSize: [FRIEND_LABEL_WIDTH, 46],
-    iconAnchor: [FRIEND_LABEL_WIDTH / 2, 10],
-    html: `
-      <div style="display:flex;flex-direction:column;align-items:center">
-        <div style="width:30px;height:30px;border-radius:15px;background:#22B07D;border:2.5px solid #ffffff;display:flex;align-items:center;justify-content:center;font-size:16px;box-sizing:border-box">${emoji ?? '🙂'}</div>
-        <div style="margin-top:3px;font-size:11px;font-weight:600;color:#1f2430;background:rgba(255,255,255,.92);padding:6px 2px;border-radius:6px;max-width:${FRIEND_LABEL_WIDTH}px;text-align:center;white-space:normal">${safe}</div>
-      </div>
-    `,
-  });
+function targetHtml(color: string, label: string): string {
+  return (
+    `<div style="width:${TARGET_LABEL_WIDTH}px;display:flex;` +
+    'flex-direction:column;align-items:center;">' +
+    dotHtml(color, 16) +
+    '<div style="margin-top:3px;max-width:' +
+    `${TARGET_LABEL_WIDTH}px;box-sizing:border-box;` +
+    'font-family:-apple-system,system-ui,sans-serif;font-size:11px;' +
+    'font-weight:600;line-height:1.25;color:#1f2430;text-align:center;' +
+    'background:rgba(255,255,255,.92);border-radius:6px;padding:2px 6px;' +
+    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+    `${escapeHtml(label)}</div></div>`
+  );
+}
+
+function friendHtml(emoji: string, name: string): string {
+  return (
+    `<div style="width:${FRIEND_LABEL_WIDTH}px;display:flex;` +
+    'flex-direction:column;align-items:center;">' +
+    `<div style="width:30px;height:30px;border-radius:50%;` +
+    'box-sizing:border-box;background:#22B07D;border:2.5px solid #ffffff;' +
+    'box-shadow:0 1px 4px rgba(0,0,0,.45);display:flex;align-items:center;' +
+    'justify-content:center;font-size:16px;line-height:1;">' +
+    `${escapeHtml(emoji)}</div>` +
+    '<div style="margin-top:3px;max-width:' +
+    `${FRIEND_LABEL_WIDTH}px;box-sizing:border-box;` +
+    'font-family:-apple-system,system-ui,sans-serif;font-size:11px;' +
+    'font-weight:600;line-height:1.25;color:#1f2430;text-align:center;' +
+    'background:rgba(255,255,255,.92);border-radius:6px;padding:2px 6px;' +
+    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+    `${escapeHtml(name)}</div></div>`
+  );
 }
 
 export function AdventureMap({
@@ -120,7 +168,17 @@ export function AdventureMap({
   accent,
   recenterSignal,
 }: AdventureMapProps) {
-  const mapRef = useRef<LMap | null>(null);
+  const scheme = useColorScheme();
+  const mapContainerRef = useRef<any>(null);
+  const mapRef = useRef<MapglMap | null>(null);
+  const markersRef = useRef<MapglMarker[]>([]);
+  const polylineRef = useRef<MapglPolyline | null>(null);
+
+  const [scriptLoaded, setScriptLoaded] = useState(false);
+  const [mapError, setMapError] = useState(false);
+
+  const mapglRef = useRef<MapglGlobal | null>(null);
+  const isMountedRef = useRef(false);
 
   const mapReadyRef = useRef(false);
   const userPannedRef = useRef(false);
@@ -140,41 +198,52 @@ export function AdventureMap({
   const stableVisited = useMemo(() => JSON.parse(visitedKey) as VisitedMapPoint[], [visitedKey]);
   const stableFriends = useMemo(() => JSON.parse(friendsKey) as FriendMapPoint[], [friendsKey]);
 
-  const [initialCamera] = useState<CameraPosition>(() => cameraFor(user, targets));
+  const [initialCamera] = useState<Camera>(() => cameraFor(user, targets));
 
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-    mapReadyRef.current = true;
-    const onMoveEnd = (_e: LeafletEvent) => {
-      if (Date.now() < programmaticMoveUntilRef.current) return;
-      userPannedRef.current = true;
+    const script = document.createElement('script');
+    script.src = MAPGL_SCRIPT_URL;
+    script.async = true;
+    script.onload = () => {
+      setScriptLoaded(true);
+      mapglRef.current = (window as any).mapgl ?? null;
     };
-    map.on('moveend', onMoveEnd);
+    script.onerror = () => {
+      setMapError(true);
+    };
+    document.head.appendChild(script);
     return () => {
-      map.off('moveend', onMoveEnd);
+      // keep the script cached for the page lifetime
     };
   }, []);
 
+  useEffect(() => {
+    isMountedRef.current = true;
+  }, []);
+
   const fitBounds = useCallback(
-    (points: [number, number][], key?: string) => {
+    (bounds: Bounds, options?: MapglFitBoundsOptions) => {
       if (!mapReadyRef.current || !mapRef.current) return;
-      if (key) appliedTargetsKeyRef.current = key;
       programmaticMoveUntilRef.current = Date.now() + PROGRAMMATIC_MOVE_GRACE_MS;
-      mapRef.current.fitBounds(points, {
-        paddingTopLeft: [VIEW_PADDING[3], VIEW_PADDING[0]],
-        paddingBottomRight: [VIEW_PADDING[1], VIEW_PADDING[2]],
-      });
+      mapRef.current.fitBounds(
+        { southWest: bounds.southWest as number[], northEast: bounds.northEast as number[] },
+        {
+          padding: VIEW_PADDING,
+          animation: { duration: 600 },
+          ...options,
+        },
+      );
     },
     [],
   );
 
   const fitTargets = useCallback(() => {
     if (!mapReadyRef.current) return;
+    appliedTargetsKeyRef.current = targetsKey;
     const points = targetsRef.current;
     if (points.length === 0) return;
-    const leafletPoints: [number, number][] = points.map((p) => [p.lat, p.lng] as [number, number]);
-    fitBounds(leafletPoints, targetsKey);
+    programmaticMoveUntilRef.current = Date.now() + PROGRAMMATIC_MOVE_GRACE_MS;
+    fitBounds(boundsOf(points));
   }, [fitBounds, targetsKey]);
 
   const syncCamera = useCallback(
@@ -186,9 +255,7 @@ export function AdventureMap({
       const targetsChanged = appliedTargetsKeyRef.current !== targetsKey;
 
       if (!current) {
-        if (targetsChanged && points.length > 0) {
-          fitTargets();
-        }
+        if (targetsChanged) fitTargets();
         return;
       }
 
@@ -206,21 +273,54 @@ export function AdventureMap({
       );
 
       if (points.length > 0 && farthestMeters <= NEARBY_TARGETS_METERS) {
-        const allPoints: [number, number][] = [
-          ...points.map((p) => [p.lat, p.lng] as [number, number]),
-          [current.lat, current.lng] as [number, number],
-        ];
-        fitBounds(allPoints);
+        fitBounds(boundsOf([...points, current]), { maxZoom: USER_ZOOM, animation: { duration: 700 } });
         return;
       }
 
-      mapRef.current.setView([current.lat, current.lng], USER_ZOOM, {
+      mapRef.current.flyTo({ lat: current.lat, lng: current.lng }, USER_ZOOM, {
         animate: true,
-        duration: 0.8,
+        duration: 800,
       });
     },
     [fitBounds, fitTargets, targetsKey],
   );
+
+  useEffect(() => {
+    if (!isMountedRef.current || !MAP_KEY || !scriptLoaded || !mapglRef.current) return;
+    const node = findNodeHandle(mapContainerRef.current) as unknown as HTMLElement | null;
+    if (!node || mapRef.current) return;
+
+    const mapgl = mapglRef.current;
+    const style = (scheme === 'dark' ? 'dark' : 'light') as 'dark' | 'light';
+    const map = new mapgl.Map(node, {
+      key: MAP_KEY,
+      center: initialCamera.center,
+      zoom: initialCamera.zoom,
+      lang: 'ru',
+      style,
+      zoomControl: false,
+      trafficControl: false,
+      copyright: 'bottomRight',
+    });
+    mapRef.current = map;
+    mapReadyRef.current = true;
+
+    const onMoveEnd = (e: MapglEvent) => {
+      if (Date.now() < programmaticMoveUntilRef.current) return;
+      if (e?.isUser === false) return;
+      userPannedRef.current = true;
+    };
+    map.on('moveend', onMoveEnd);
+
+    syncCamera();
+
+    return () => {
+      map.off('moveend', onMoveEnd);
+      map.destroy();
+      mapRef.current = null;
+      mapReadyRef.current = false;
+    };
+  }, [scriptLoaded, scheme, initialCamera, syncCamera]);
 
   useEffect(() => {
     userRef.current = user;
@@ -238,49 +338,103 @@ export function AdventureMap({
     syncCamera(true);
   }, [recenterSignal, syncCamera]);
 
+  useEffect(() => {
+    if (!mapReadyRef.current || !mapRef.current || !mapglRef.current) return;
+
+    markersRef.current.forEach((m) => m.destroy());
+    markersRef.current = [];
+    if (polylineRef.current) {
+      polylineRef.current.destroy();
+      polylineRef.current = null;
+    }
+
+    const mapgl = mapglRef.current;
+    const map = mapRef.current;
+
+    if (stableRoute.length >= 2) {
+      polylineRef.current = new mapgl.Polyline(map, {
+        coordinates: stableRoute.map((p) => [p.lng, p.lat]),
+        color: accent,
+        width: 4,
+        interactive: false,
+      });
+    }
+
+    stableTargets.forEach((target) => {
+      markersRef.current.push(
+        new mapgl.HtmlMarker(map, {
+          coordinates: [target.lng, target.lat],
+          html: targetHtml(accent, target.label ?? 'Цель'),
+          anchor: [TARGET_LABEL_WIDTH / 2, 8],
+          zIndex: 20,
+          preventMapInteractions: false,
+          labeling: { type: 'none' },
+        }),
+      );
+    });
+
+    stableVisited.forEach((place) => {
+      markersRef.current.push(
+        new mapgl.HtmlMarker(map, {
+          coordinates: [place.lng, place.lat],
+          html: dotHtml(VISITED_DOT_COLOR, 14),
+          anchor: [7, 7],
+          zIndex: 15,
+          preventMapInteractions: false,
+          labeling: { type: 'none' },
+        }),
+      );
+    });
+
+    stableFriends.forEach((friend) => {
+      markersRef.current.push(
+        new mapgl.HtmlMarker(map, {
+          coordinates: [friend.lng, friend.lat],
+          html: friendHtml(friend.emoji ?? '🙂', friend.name ?? 'Друг'),
+          anchor: [FRIEND_LABEL_WIDTH / 2, 15],
+          zIndex: 30,
+          preventMapInteractions: false,
+          labeling: { type: 'none' },
+        }),
+      );
+    });
+
+    if (user) {
+      markersRef.current.push(
+        new mapgl.HtmlMarker(map, {
+          coordinates: [user.lng, user.lat],
+          html: dotHtml(USER_DOT_COLOR, 18),
+          anchor: [9, 9],
+          zIndex: 40,
+          preventMapInteractions: false,
+          labeling: { type: 'none' },
+        }),
+      );
+    }
+  }, [stableRoute, stableTargets, stableVisited, stableFriends, user, accent]);
+
+  if (!MAP_KEY) {
+    return (
+      <ThemedView style={styles.fallback}>
+        <ThemedText type="smallBold">Карта 2ГИС не настроена</ThemedText>
+        <ThemedText type="small" themeColor="textSecondary" style={styles.hint}>
+          Добавь EXPO_PUBLIC_2GIS_MAPGL_KEY в .env (ключ выдаётся на
+          dev.2gis.com) и перезапусти сервер через npx expo start -c.
+        </ThemedText>
+      </ThemedView>
+    );
+  }
+
   return (
     <ThemedView style={styles.container}>
-      <MapContainer
-        ref={mapRef}
-        whenReady={() => {
-          mapReadyRef.current = true;
-        }}
-        style={styles.map}
-        center={[initialCamera.latitude, initialCamera.longitude]}
-        zoom={initialCamera.zoom}
-        scrollWheelZoom={false}
-        touchZoom
-        doubleClickZoom
-        boxZoom
-        dragging
-        zoomControl={false}
-        attributionControl={false}
-      >
-        <TileLayer
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
-        />
-
-        {stableRoute.length >= 2 && (
-          <Polyline positions={stableRoute.map((p) => [p.lat, p.lng] as [number, number])} color={accent} weight={4} />
-        )}
-
-        {stableTargets.map((target) => (
-          <Marker key={target.id} position={[target.lat, target.lng]} icon={targetIcon(accent, target.label ?? 'Цель')} />
-        ))}
-
-        {stableVisited.map((place) => (
-          <Marker key={place.id} position={[place.lat, place.lng]} icon={dotIcon(VISITED_DOT_COLOR, 14)} />
-        ))}
-
-        {stableFriends.map((friend) => (
-          <Marker key={friend.id} position={[friend.lat, friend.lng]} icon={friendIcon(friend.emoji ?? '🙂', friend.name ?? 'Друг')} />
-        ))}
-
-        {user && (
-          <Marker key="user-position" position={[user.lat, user.lng]} icon={dotIcon(USER_DOT_COLOR, 18)} />
-        )}
-      </MapContainer>
+      <View ref={mapContainerRef} style={styles.map} />
+      {mapError && (
+        <ThemedView type="backgroundElement" style={styles.errorCard}>
+          <ThemedText type="small" themeColor="danger">
+            Не удалось загрузить карту 2ГИС — проверь подключение к интернету.
+          </ThemedText>
+        </ThemedView>
+      )}
     </ThemedView>
   );
 }
@@ -291,7 +445,25 @@ const styles = StyleSheet.create({
   },
   map: {
     flex: 1,
-    width: '100%',
-    height: '100%',
+  },
+  fallback: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: Spacing.four,
+    gap: Spacing.two,
+  },
+  hint: {
+    textAlign: 'center',
+    maxWidth: 320,
+  },
+  errorCard: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    paddingHorizontal: Spacing.three,
+    paddingTop: Spacing.two,
+    paddingBottom: Spacing.one,
   },
 });
